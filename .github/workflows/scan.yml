@@ -10,6 +10,8 @@ on:
 permissions:
   contents: read
 
+# One long-running job scans every 60 seconds for ~5h50m.
+# The schedule restarts it; the concurrency group stops overlap.
 concurrency:
   group: deal-hunter-scan
   cancel-in-progress: false
@@ -17,7 +19,7 @@ concurrency:
 jobs:
   scan:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 358
     env:
       DATABASE_URL: ${{ secrets.DATABASE_URL }}
       TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
@@ -26,7 +28,7 @@ jobs:
       EBAY_CLIENT_ID: ${{ secrets.EBAY_CLIENT_ID }}
       EBAY_CLIENT_SECRET: ${{ secrets.EBAY_CLIENT_SECRET }}
     steps:
-      - name: Check out private or public source
+      - name: Check out source
         uses: actions/checkout@v4
       - name: Set up Node.js
         uses: actions/setup-node@v4
@@ -38,21 +40,21 @@ jobs:
       - name: Verify required secrets
         shell: bash
         run: |
-          for name in DATABASE_URL; do
-            if [ -z "${!name}" ]; then
-              echo "Missing required repository secret: ${name}" >&2
-              exit 1
-            fi
-          done
-      - name: Warn when Telegram is not configured
+          if [ -z "$DATABASE_URL" ]; then echo "Missing DATABASE_URL" >&2; exit 1; fi
+          if [ -z "$TELEGRAM_BOT_TOKEN" ] || [ -z "$TELEGRAM_CHAT_ID" ]; then echo "::warning::Telegram not configured"; fi
+      - name: Scan every minute and send qualified Telegram alerts
         shell: bash
-        run: |
-          for name in TELEGRAM_BOT_TOKEN TELEGRAM_CHAT_ID; do
-            if [ -z "${!name}" ]; then
-              echo "::warning::Missing ${name}; the scan will run, but verified Telegram alerts cannot be delivered."
-            fi
-          done
-      - name: Scan feeds and send qualified Telegram alerts
         env:
           NODE_OPTIONS: --conditions=react-server
-        run: npm run scan
+        run: |
+          end=$((SECONDS + 350*60))
+          n=0
+          while [ $SECONDS -lt $end ]; do
+            start=$SECONDS
+            n=$((n+1))
+            echo "::group::Scan $n ($(date -u +%H:%M:%S))"
+            timeout 170 npm run scan || echo "::warning::Scan $n failed; retrying next minute"
+            echo "::endgroup::"
+            wait=$((60 - (SECONDS - start)))
+            if [ $wait -gt 0 ]; then sleep $wait; fi
+          done
