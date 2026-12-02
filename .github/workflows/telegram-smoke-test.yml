@@ -1,0 +1,36 @@
+name: Telegram smoke test
+on:
+  push:
+    paths:
+      - ".github/workflows/telegram-smoke-test.yml"
+jobs:
+  telegram:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify bot and deliver one test message
+        env:
+          BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          node --input-type=module <<'NODE'
+          const token = process.env.BOT_TOKEN;
+          const chatId = process.env.CHAT_ID;
+          if (!token || !chatId) {
+            console.log(JSON.stringify({bot_authenticated:false,message_delivered:false,reason:"missing_secret"}));
+            process.exit(1);
+          }
+          const base = `https://api.telegram.org/bot${token}`;
+          const me = await fetch(`${base}/getMe`);
+          const meData = await me.json();
+          if (!me.ok || !meData.ok) {
+            console.log(JSON.stringify({bot_authenticated:false,message_delivered:false}));
+            process.exit(1);
+          }
+          const sent = await fetch(`${base}/sendMessage`, {
+            method:"POST", headers:{"content-type":"application/json"},
+            body:JSON.stringify({chat_id:chatId,text:"✅ Deal Hunter test: Telegram alerts are connected. Verified deals only; checkout disabled."})
+          });
+          const sentData = await sent.json();
+          console.log(JSON.stringify({bot_authenticated:true,bot_username:meData.result.username,message_delivered:sent.ok && sentData.ok}));
+          if (!sent.ok || !sentData.ok) process.exit(1);
+          NODE
