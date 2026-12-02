@@ -185,7 +185,7 @@ export const mydealzSource = createPepperSource({
   id: 'mydealz',
   origin: 'https://www.mydealz.de',
   imageHost: 'https://static.mydealz.de',
-  feeds: ['https://www.mydealz.de/rss/alles', 'https://www.mydealz.de/rss/trending'],
+  feeds: ['https://www.mydealz.de/rss/alles', 'https://www.mydealz.de/rss/trending', 'https://www.mydealz.de/rss/hot', 'https://www.mydealz.de/rss/gruppe/preisfehler', 'https://www.mydealz.de/rss/gruppe/elektronik', 'https://www.mydealz.de/rss/gruppe/gaming'],
   shipsToGermany: 'unknown',
   hasDetailState: true,
 })
@@ -194,7 +194,7 @@ export const preisjaegerSource = createPepperSource({
   id: 'preisjaeger',
   origin: 'https://www.preisjaeger.at',
   imageHost: 'https://static.preisjaeger.at',
-  feeds: ['https://www.preisjaeger.at/rss/alle', 'https://www.preisjaeger.at/rss/trends'],
+  feeds: ['https://www.preisjaeger.at/rss/alle', 'https://www.preisjaeger.at/rss/trends', 'https://www.preisjaeger.at/rss/hot', 'https://www.preisjaeger.at/rss/gruppe/preisfehler'],
   shipsToGermany: 'unknown',
   hasDetailState: false,
 })
