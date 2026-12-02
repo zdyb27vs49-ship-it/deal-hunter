@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto'
 import type { PoolClient } from 'pg'
 import { pool } from '@/lib/db'
 import { SCAN_LIMITS, SCAN_RULES } from './config'
-import { extractModel, mapWithConcurrency, matchCategory, normalizeTitle } from './parse'
+import { extractModel, mapWithConcurrency, matchCategory, mentionsPriceError, normalizeTitle } from './parse'
 import { mydealzSource, preisjaegerSource } from './sources/pepper'
 import { dealDoktorSource } from './sources/dealdoktor'
 import { ebaySource } from './sources/ebay'
@@ -34,7 +34,9 @@ function assess(deal: RawDeal, history?: Awaited<ReturnType<typeof getKeepaHisto
   const discount = discountRaw === undefined ? undefined : Math.round(discountRaw * 10) / 10
   const reasons: string[] = []
   if (!deal.price || deal.price <= 0) reasons.push('Current price not identified')
-  if (!marketPrice || !marketSource || !TRUSTED_MARKETS.has(marketSource)) reasons.push('No defensible market price (90-day Keepa average or MyDealz page comparator required)')
+  // Posts flagged as a price error (Preisfehler) may use the normal/UVP price they quote.
+  const priceError = mentionsPriceError(deal.text) && marketSource === 'claimed_original_price'
+  if (!marketPrice || !marketSource || (!TRUSTED_MARKETS.has(marketSource) && !priceError)) reasons.push('No defensible market price (90-day Keepa average or MyDealz page comparator required)')
   if (deal.isLive !== true) reasons.push('Offer not confirmed live on the source page')
   if (deal.shipsToGermany !== 'yes') reasons.push('Germany delivery not confirmed')
   if (!/^New/i.test(deal.condition ?? '')) reasons.push('New condition not confirmed')
@@ -131,7 +133,7 @@ export async function runScan(trigger = 'manual') {
       const alreadyAlerted = row.alerted_at && Date.now() - new Date(row.alerted_at).getTime() < SCAN_RULES.realertAfterDays * 86400_000
       const duplicateProduct = await client.query('SELECT 1 FROM deals WHERE dedupe_key=$1 AND id<>$2 AND alerted_at IS NOT NULL LIMIT 1',[dedupeKey,row.id])
       if (a.verified && !alreadyAlerted && !duplicateProduct.rowCount && alerts < SCAN_RULES.maxAlertsPerScan) {
-        const sent = await sendDealAlert({ title: deal.title, url: deal.dealUrl, store: deal.merchant, price: deal.price, originalPrice: a.marketPrice, currency: 'EUR', imageUrl: deal.imageUrl, stock: stockText(deal), notes: `Verified ${a.discount}% below ${a.marketSource}; Germany delivery confirmed. Quantity limit: ${SCAN_RULES.maxQuantity}. Purchase/checkout is disabled.` })
+        const sent = await sendDealAlert({ title: deal.title, url: deal.dealUrl, store: deal.merchant, price: deal.price, originalPrice: a.marketPrice, currency: 'EUR', imageUrl: deal.imageUrl, stock: stockText(deal), notes: `${mentionsPriceError(deal.text) ? 'PREISFEHLER! ' : ''}Verified ${a.discount}% below ${a.marketSource}; Germany delivery confirmed. Quantity limit: ${SCAN_RULES.maxQuantity}. Purchase/checkout is disabled.` })
         if (sent.ok) { alerts++; await client.query('UPDATE deals SET alerted_at=NOW(),alert_error=NULL WHERE id=$1',[row.id]) }
         else {
           await client.query('UPDATE deals SET alert_error=$2 WHERE id=$1',[row.id,sent.reason])
