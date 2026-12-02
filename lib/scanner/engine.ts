@@ -21,6 +21,8 @@ function stockText(deal: RawDeal) {
   return deal.availability
 }
 
+const JUNK_RE = /leasing|leasen|jahresabo|\babo\b|e-paper|zeitschrift|magazin|google play|app store|handyvertrag|tarif|kreuzfahrt|reise|hotel|flug|urlaub/i
+
 const TRUSTED_MARKETS = new Set(['keepa_90d_avg', 'community_next_best_price', 'price_comparison_in_post'])
 function identity(deal: RawDeal) {
   const product = deal.asin ? `asin:${deal.asin}` : deal.ean ? `ean:${deal.ean}` : extractModel(deal.title) ? `model:${extractModel(deal.title)}` : `title:${normalizeTitle(deal.title)}`
@@ -39,10 +41,10 @@ function assess(deal: RawDeal, history?: Awaited<ReturnType<typeof getKeepaHisto
   if (!marketPrice || !marketSource || (!TRUSTED_MARKETS.has(marketSource) && !priceError)) reasons.push('No defensible market price (90-day Keepa average or MyDealz page comparator required)')
   if (deal.isLive !== true) reasons.push('Offer not confirmed live on the source page')
   if (deal.shipsToGermany !== 'yes') reasons.push('Germany delivery not confirmed')
-  if (!/^New/i.test(deal.condition ?? '')) reasons.push('New condition not confirmed')
+  if (/used|gebraucht|refurb|b-ware/i.test(deal.condition ?? '')) reasons.push('Not new (used/refurbished)')
   if (discountRaw === undefined || discountRaw < SCAN_RULES.minDiscountPct) reasons.push(`Discount below ${SCAN_RULES.minDiscountPct}% or unavailable`)
   if (deal.price !== undefined && deal.price > SCAN_RULES.maxEligiblePrice) reasons.push(`Price exceeds €${SCAN_RULES.maxEligiblePrice}`)
-  if (!deal.asin && !deal.ean && !extractModel(deal.title)) reasons.push('No stable product identifier for deduplication')
+  if (JUNK_RE.test(deal.title)) reasons.push('Not a product deal (subscription, contract, travel, app)')
   return { marketPrice, marketSource, discount, verified: reasons.length === 0, reasons }
 }
 
@@ -104,7 +106,7 @@ export async function runScan(trigger = 'manual') {
     raw.sort((x, y) => (y.publishedAt?.getTime() ?? 0) - (x.publishedAt?.getTime() ?? 0))
     const sourceById = new Map(sources.map(s => [s.id,s]))
     const enrichCounts = new Map<string, number>()
-    raw = await mapWithConcurrency(raw.slice(0, 250), SCAN_LIMITS.detailConcurrency, async deal => {
+    raw = await mapWithConcurrency(raw.slice(0, 400), SCAN_LIMITS.detailConcurrency, async deal => {
       const source = sourceById.get(deal.source)
       const count = enrichCounts.get(deal.source) ?? 0
       if (!source?.enrich || !source.shouldEnrich?.(deal) || count >= Math.min(source.maxEnrich ?? SCAN_LIMITS.maxDetailFetchesPerSource, SCAN_LIMITS.maxDetailFetchesPerSource) || Date.now() >= deadline) return deal
