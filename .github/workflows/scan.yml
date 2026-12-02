@@ -9,9 +9,12 @@ on:
 
 permissions:
   contents: read
+  actions: write
 
-# One long-running job scans every 60 seconds for ~5h50m.
-# The schedule restarts it; the concurrency group stops overlap.
+# Always-on scanner: one job scans every 60 seconds for ~5h50m, then
+# starts its own successor (workflow_dispatch), which queues and begins
+# the moment this one ends. The 5-minute schedule is only a backup that
+# restarts the chain if it ever breaks. Only one run is active at a time.
 concurrency:
   group: deal-hunter-scan
   cancel-in-progress: false
@@ -28,6 +31,10 @@ jobs:
       EBAY_CLIENT_ID: ${{ secrets.EBAY_CLIENT_ID }}
       EBAY_CLIENT_SECRET: ${{ secrets.EBAY_CLIENT_SECRET }}
     steps:
+      - name: Start the next run (queues until this one finishes)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run scan.yml --repo "$GITHUB_REPOSITORY" --ref main || echo "::warning::Could not queue next run; schedule will restart"
       - name: Check out source
         uses: actions/checkout@v4
       - name: Set up Node.js
@@ -47,7 +54,7 @@ jobs:
         env:
           NODE_OPTIONS: --conditions=react-server
         run: |
-          end=$((SECONDS + 350*60))
+          end=$((SECONDS + 345*60))
           n=0
           while [ $SECONDS -lt $end ]; do
             start=$SECONDS
