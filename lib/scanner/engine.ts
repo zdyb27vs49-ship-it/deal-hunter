@@ -8,12 +8,20 @@ import { extractModel, mapWithConcurrency, matchCategory, normalizeTitle } from 
 import { mydealzSource, preisjaegerSource } from './sources/pepper'
 import { dealDoktorSource } from './sources/dealdoktor'
 import { ebaySource } from './sources/ebay'
+import { blogSources } from './sources/blogs'
 import { getKeepaHistory, keepaConfigured } from './keepa'
 import type { DealSource, RawDeal } from './types'
 import { sendDealAlert } from '@/lib/telegram'
 
-const sources: DealSource[] = [mydealzSource, dealDoktorSource, preisjaegerSource, ebaySource]
-const TRUSTED_MARKETS = new Set(['keepa_90d_avg', 'community_next_best_price'])
+const sources: DealSource[] = [mydealzSource, dealDoktorSource, preisjaegerSource, ebaySource, ...blogSources]
+
+function stockText(deal: RawDeal) {
+  const n = deal.text.match(/nur\s+noch\s+(\d+)\s+(?:st(?:ü|ue)ck\s+)?(?:auf\s+lager|verf(?:ü|ue)gbar)/i)?.[1] ?? deal.text.match(/(\d+)\s+(?:verf(?:ü|ue)gbar|available|auf\s+lager)/i)?.[1]
+  if (n) return `Nur noch ${n} auf Lager`
+  return deal.availability
+}
+
+const TRUSTED_MARKETS = new Set(['keepa_90d_avg', 'community_next_best_price', 'price_comparison_in_post'])
 function identity(deal: RawDeal) {
   const product = deal.asin ? `asin:${deal.asin}` : deal.ean ? `ean:${deal.ean}` : extractModel(deal.title) ? `model:${extractModel(deal.title)}` : `title:${normalizeTitle(deal.title)}`
   return createHash('sha256').update(product).digest('hex')
@@ -90,9 +98,11 @@ export async function runScan(trigger = 'manual') {
     let raw = perSource.flat()
     const seen = new Set<string>()
     raw = raw.filter(d => { const key = `${d.source}:${d.sourceId}`; if (seen.has(key)) return false; seen.add(key); return true })
+    // Newest posts first, so fresh deals from every source are checked inside the time budget.
+    raw.sort((x, y) => (y.publishedAt?.getTime() ?? 0) - (x.publishedAt?.getTime() ?? 0))
     const sourceById = new Map(sources.map(s => [s.id,s]))
     const enrichCounts = new Map<string, number>()
-    raw = await mapWithConcurrency(raw.slice(0, 100), SCAN_LIMITS.detailConcurrency, async deal => {
+    raw = await mapWithConcurrency(raw.slice(0, 250), SCAN_LIMITS.detailConcurrency, async deal => {
       const source = sourceById.get(deal.source)
       const count = enrichCounts.get(deal.source) ?? 0
       if (!source?.enrich || !source.shouldEnrich?.(deal) || count >= Math.min(source.maxEnrich ?? SCAN_LIMITS.maxDetailFetchesPerSource, SCAN_LIMITS.maxDetailFetchesPerSource) || Date.now() >= deadline) return deal
@@ -121,7 +131,7 @@ export async function runScan(trigger = 'manual') {
       const alreadyAlerted = row.alerted_at && Date.now() - new Date(row.alerted_at).getTime() < SCAN_RULES.realertAfterDays * 86400_000
       const duplicateProduct = await client.query('SELECT 1 FROM deals WHERE dedupe_key=$1 AND id<>$2 AND alerted_at IS NOT NULL LIMIT 1',[dedupeKey,row.id])
       if (a.verified && !alreadyAlerted && !duplicateProduct.rowCount && alerts < SCAN_RULES.maxAlertsPerScan) {
-        const sent = await sendDealAlert({ title: deal.title, url: deal.dealUrl, store: deal.merchant, price: deal.price, originalPrice: a.marketPrice, currency: 'EUR', notes: `Verified ${a.discount}% below ${a.marketSource}; Germany delivery confirmed. Quantity limit: ${SCAN_RULES.maxQuantity}. Purchase/checkout is disabled.` })
+        const sent = await sendDealAlert({ title: deal.title, url: deal.dealUrl, store: deal.merchant, price: deal.price, originalPrice: a.marketPrice, currency: 'EUR', imageUrl: deal.imageUrl, stock: stockText(deal), notes: `Verified ${a.discount}% below ${a.marketSource}; Germany delivery confirmed. Quantity limit: ${SCAN_RULES.maxQuantity}. Purchase/checkout is disabled.` })
         if (sent.ok) { alerts++; await client.query('UPDATE deals SET alerted_at=NOW(),alert_error=NULL WHERE id=$1',[row.id]) }
         else {
           await client.query('UPDATE deals SET alert_error=$2 WHERE id=$1',[row.id,sent.reason])
