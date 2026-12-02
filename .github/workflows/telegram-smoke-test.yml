@@ -31,6 +31,6 @@ jobs:
             body:JSON.stringify({chat_id:chatId,text:"✅ Deal Hunter test: Telegram alerts are connected. Verified deals only; checkout disabled."})
           });
           const sentData = await sent.json();
-          console.log(JSON.stringify({bot_authenticated:true,bot_username:meData.result.username,message_delivered:sent.ok && sentData.ok}));
+          console.log(JSON.stringify({bot_authenticated:true,bot_username:meData.result.username,message_delivered:sent.ok && sentData.ok,...(!sent.ok || !sentData.ok ? {telegram_error_code:sentData.error_code,telegram_description:sentData.description} : {})}));
           if (!sent.ok || !sentData.ok) process.exit(1);
           NODE
