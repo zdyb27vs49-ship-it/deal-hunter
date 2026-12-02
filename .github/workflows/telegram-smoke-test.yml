@@ -1,36 +1,69 @@
-name: Telegram smoke test
+name: Telegram chat repair
 on:
   push:
     paths:
       - ".github/workflows/telegram-smoke-test.yml"
+permissions:
+  actions: write
+  contents: read
 jobs:
   telegram:
     runs-on: ubuntu-latest
+    timeout-minutes: 3
     steps:
-      - name: Verify bot and deliver one test message
+      - name: Locate the started private chat and save the recipient securely
         env:
           BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPOSITORY: ${{ github.repository }}
         run: |
+          npm install --no-save libsodium-wrappers
           node --input-type=module <<'NODE'
+          import sodium from "libsodium-wrappers";
+          await sodium.ready;
           const token = process.env.BOT_TOKEN;
-          const chatId = process.env.CHAT_ID;
-          if (!token || !chatId) {
-            console.log(JSON.stringify({bot_authenticated:false,message_delivered:false,reason:"missing_secret"}));
+          const repo = process.env.REPOSITORY;
+          const ghToken = process.env.GH_TOKEN;
+          if (!token || !repo || !ghToken) {
+            console.log(JSON.stringify({bot_authenticated:false,started_chat_found:false,chat_secret_updated:false,message_delivered:false,reason:"missing_configuration"}));
             process.exit(1);
           }
           const base = `https://api.telegram.org/bot${token}`;
-          const me = await fetch(`${base}/getMe`);
-          const meData = await me.json();
-          if (!me.ok || !meData.ok) {
-            console.log(JSON.stringify({bot_authenticated:false,message_delivered:false}));
+          const meRes = await fetch(`${base}/getMe`);
+          const me = await meRes.json();
+          if (!meRes.ok || !me.ok) {
+            console.log(JSON.stringify({bot_authenticated:false,started_chat_found:false,chat_secret_updated:false,message_delivered:false}));
             process.exit(1);
           }
-          const sent = await fetch(`${base}/sendMessage`, {
-            method:"POST", headers:{"content-type":"application/json"},
-            body:JSON.stringify({chat_id:chatId,text:"✅ Deal Hunter test: Telegram alerts are connected. Verified deals only; checkout disabled."})
-          });
-          const sentData = await sent.json();
-          console.log(JSON.stringify({bot_authenticated:true,bot_username:meData.result.username,message_delivered:sent.ok && sentData.ok,...(!sent.ok || !sentData.ok ? {telegram_error_code:sentData.error_code,telegram_description:sentData.description} : {})}));
-          if (!sent.ok || !sentData.ok) process.exit(1);
+          const updatesRes = await fetch(`${base}/getUpdates?timeout=0`);
+          const updates = await updatesRes.json();
+          if (!updatesRes.ok || !updates.ok) {
+            console.log(JSON.stringify({bot_authenticated:true,started_chat_found:false,chat_secret_updated:false,message_delivered:false,telegram_error_code:updates.error_code,telegram_description:updates.description}));
+            process.exit(1);
+          }
+          const startUpdate = (updates.result || []).filter(x => x.message?.chat?.type === "private" && x.message?.from?.is_bot !== true && /^\/start(?:\s|$)/.test(x.message?.text || "")).at(-1);
+          if (!startUpdate) {
+            console.log(JSON.stringify({bot_authenticated:true,started_chat_found:false,chat_secret_updated:false,message_delivered:false}));
+            process.exit(1);
+          }
+          const chatId = String(startUpdate.message.chat.id);
+          const headers = {authorization:`Bearer ${ghToken}`,accept:"application/vnd.github+json","x-github-api-version":"2022-11-28","content-type":"application/json"};
+          const keyRes = await fetch(`https://api.github.com/repos/${repo}/actions/secrets/public-key`,{headers});
+          if (!keyRes.ok) {
+            console.log(JSON.stringify({bot_authenticated:true,started_chat_found:true,chat_secret_updated:false,message_delivered:false,github_status:keyRes.status}));
+            process.exit(1);
+          }
+          const key = await keyRes.json();
+          const pubKey = sodium.from_base64(key.key,sodium.base64_variants.ORIGINAL);
+          const sealed = sodium.crypto_box_seal(Buffer.from(chatId,"utf8"),pubKey);
+          const encryptedValue = sodium.to_base64(sealed,sodium.base64_variants.ORIGINAL);
+          const putRes = await fetch(`https://api.github.com/repos/${repo}/actions/secrets/TELEGRAM_CHAT_ID`,{method:"PUT",headers,body:JSON.stringify({encrypted_value:encryptedValue,key_id:key.key_id})});
+          if (!putRes.ok) {
+            console.log(JSON.stringify({bot_authenticated:true,started_chat_found:true,chat_secret_updated:false,message_delivered:false,github_status:putRes.status}));
+            process.exit(1);
+          }
+          const sentRes = await fetch(`${base}/sendMessage`,{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({chat_id:chatId,text:"✅ Deal Hunter test: Telegram alerts are connected. Verified deals only; checkout disabled."})});
+          const sent = await sentRes.json();
+          console.log(JSON.stringify({bot_authenticated:true,bot_username:me.result.username,started_chat_found:true,chat_secret_updated:true,message_delivered:sentRes.ok && sent.ok,...(!sentRes.ok || !sent.ok ? {telegram_error_code:sent.error_code,telegram_description:sent.description} : {})}));
+          if (!sentRes.ok || !sent.ok) process.exit(1);
           NODE
