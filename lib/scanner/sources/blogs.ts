@@ -116,6 +116,10 @@ export const BLOG_FEEDS: [id: string, url: string][] = [
   ['mydealz-freebies', 'https://www.mydealz.de/rss/gruppe/freebies'],
   ['monsterdealz', 'https://www.monsterdealz.de/feed/'],
   ['mein-deal', 'https://www.mein-deal.com/feed/'],
+  // Dedicated price-error (Preisfehler) feeds
+  ['preisjaeger-preisfehler', 'https://www.preisjaeger.at/rss/gruppe/preisfehler'],
+  ['mytopdeals-preisfehler', 'https://www.mytopdeals.net/tag/preisfehler/feed/'],
+  ['mein-deal-preisfehler', 'https://www.mein-deal.com/category/preisfehler/feed/'],
 ]
 
 export const blogSources: DealSource[] = BLOG_FEEDS.map(([id, url]) => makeRssSource(id, url))
