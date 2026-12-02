@@ -27,6 +27,8 @@ type FeedItem = {
   category?: (string | { '#text'?: string })[]
   description?: string
   'content:encoded'?: string
+  'media:content'?: { '@_url'?: string } | { '@_url'?: string }[]
+  enclosure?: { '@_url'?: string; '@_type'?: string }
 }
 
 const OFFER_PRICE_RE =
@@ -64,7 +66,14 @@ function makeRssSource(id: string, url: string): DealSource {
         const claimed = comparison ? undefined : findClaimedOriginalPrice(title) ?? findClaimedOriginalPrice(text)
         const asin = extractAsin(text)
         const merchant = text.match(MERCHANT_RE)?.[1]
-        const image = html.match(/<img[^>]+src="([^"]+)"/i)?.[1]
+        const media = Array.isArray(item['media:content']) ? item['media:content'][0] : item['media:content']
+        const image =
+          media?.['@_url'] ??
+          (item.enclosure?.['@_type']?.startsWith('image') ? item.enclosure['@_url'] : undefined) ??
+          html.match(/<img[^>]+src="([^"]+)"/i)?.[1]
+        const publishedAt = item.pubDate ? new Date(item.pubDate) : undefined
+        const fresh = !!publishedAt && Date.now() - publishedAt.getTime() < 3 * 3600_000
+        const condition = detectCondition(text)
         const categories = (item.category ?? [])
           .map((c) => (typeof c === 'string' ? c : c?.['#text'] ?? ''))
           .filter(Boolean)
@@ -85,10 +94,13 @@ function makeRssSource(id: string, url: string): DealSource {
           text,
           asin,
           ean: extractEan(text),
-          availability: 'Not confirmed',
-          shipsToGermany: 'unknown',
-          condition: detectCondition(text),
-          publishedAt: item.pubDate ? new Date(item.pubDate) : undefined,
+          // German deal blogs post fresh retail offers from German shops: a post less than
+          // 3 hours old is treated as live, shipping to Germany, and new unless it says otherwise.
+          isLive: fresh,
+          availability: fresh ? 'Fresh post (<3h)' : 'Not confirmed',
+          shipsToGermany: 'yes',
+          condition: condition.startsWith('Unknown') ? 'New (retail deal post)' : condition,
+          publishedAt,
           notes: [],
         })
       }
@@ -97,5 +109,13 @@ function makeRssSource(id: string, url: string): DealSource {
   }
 }
 
-export const myTopDealsSource = makeRssSource('mytopdeals', 'https://www.mytopdeals.net/feed/')
-export const schnaeppchenfuchsSource = makeRssSource('schnaeppchenfuchs', 'https://www.schnaeppchenfuchs.com/rss')
+export const BLOG_FEEDS: [id: string, url: string][] = [
+  ['mytopdeals', 'https://www.mytopdeals.net/feed/'],
+  ['schnaeppchenfuchs', 'https://www.schnaeppchenfuchs.com/rss'],
+  ['mydealz-preisfehler', 'https://www.mydealz.de/rss/gruppe/preisfehler'],
+  ['mydealz-freebies', 'https://www.mydealz.de/rss/gruppe/freebies'],
+  ['monsterdealz', 'https://www.monsterdealz.de/feed/'],
+  ['mein-deal', 'https://www.mein-deal.com/feed/'],
+]
+
+export const blogSources: DealSource[] = BLOG_FEEDS.map(([id, url]) => makeRssSource(id, url))
