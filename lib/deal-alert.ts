@@ -6,6 +6,10 @@ export type DealAlert = {
   originalPrice?: number
   currency: string
   notes?: string
+  /** Product photo shown above the alert. */
+  imageUrl?: string
+  /** Stock / availability text, e.g. 'Nur noch 3 auf Lager'. */
+  stock?: string
 }
 
 type ValidationResult = { ok: true; alert: DealAlert } | { ok: false; errors: string[] }
