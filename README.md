@@ -4,9 +4,11 @@ The scanner checks German and European deal feeds, records candidates in Neon Po
 
 ## Fast hosted polling
 
-The low-cost design uses a Cloudflare Worker Cron Trigger every minute. That tiny Worker only checks GitHub Actions for an active scan and dispatches the scan workflow when one is not already running. A GitHub-hosted runner performs feed parsing and database work, so neither the scanner nor the bot depends on this laptop being on.
+The repository currently runs direct scans on GitHub Actions every five minutes and on updates to `main`. A GitHub-hosted runner performs feed parsing and database work, so neither the scanner nor the bot depends on this laptop being on. The workflow can also be dispatched manually.
 
-Deal feeds expose polling feeds rather than push events. One-minute polling is the fastest practical free cadence here, but delivery can still be delayed by feed updates, GitHub runner queue time, and Telegram. It cannot guarantee the exact instant a retailer posts an offer.
+For one-minute polling, a Cloudflare Worker Cron Trigger can check GitHub Actions for an active scan and dispatch the workflow when one is not already running. The Worker configuration and dispatcher are included, but the Worker still needs to be deployed and given its Cloudflare secrets and variables.
+
+Deal feeds expose polling feeds rather than push events. The active five-minute schedule is the baseline; the optional one-minute dispatcher is faster, but feed updates, GitHub runner queue time, and Telegram can still delay delivery. Polling cannot guarantee the exact instant a retailer posts an offer.
 
 Cloudflare Workers Free includes 100,000 requests per day; this schedule uses 1,440 Cron invocations per day. Its Worker CPU is limited to 10 ms, so the dispatcher intentionally does only small API requests and leaves scanning to the hosted runner. GitHub Free includes 2,000 Actions minutes per month for private repositories, which is not enough for continuous minute-level scans. Standard runner minutes are free for public repositories. The source contains no secrets, but choosing a public repo makes the code visible.
 
@@ -14,11 +16,8 @@ Cloudflare Workers Free includes 100,000 requests per day; this schedule uses 1,
 
 Never commit `.env.local` or paste secret values into source files.
 
-Set these GitHub Actions repository secrets for the scanner:
+Set `DATABASE_URL` as a GitHub Actions repository secret for persistent scanning. For Telegram alerts, also set `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID`. A scan can run without the Telegram secrets, but verified deals will not be delivered.
 
-- `DATABASE_URL`
-- `TELEGRAM_BOT_TOKEN`
-- `TELEGRAM_CHAT_ID`
 - Optional: `KEEPA_API_KEY`, `EBAY_CLIENT_ID`, `EBAY_CLIENT_SECRET`
 
 Set these Cloudflare Worker secrets:
