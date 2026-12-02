@@ -1,0 +1,147 @@
+import 'server-only'
+
+import { createHash } from 'node:crypto'
+import type { PoolClient } from 'pg'
+import { pool } from '@/lib/db'
+import { SCAN_LIMITS, SCAN_RULES } from './config'
+import { extractModel, mapWithConcurrency, matchCategory, normalizeTitle } from './parse'
+import { mydealzSource, preisjaegerSource } from './sources/pepper'
+import { dealDoktorSource } from './sources/dealdoktor'
+import { ebaySource } from './sources/ebay'
+import { getKeepaHistory, keepaConfigured } from './keepa'
+import type { DealSource, RawDeal } from './types'
+import { sendDealAlert } from '@/lib/telegram'
+
+const sources: DealSource[] = [mydealzSource, dealDoktorSource, preisjaegerSource, ebaySource]
+const TRUSTED_MARKETS = new Set(['keepa_90d_avg', 'community_next_best_price'])
+function identity(deal: RawDeal) {
+  const product = deal.asin ? `asin:${deal.asin}` : deal.ean ? `ean:${deal.ean}` : extractModel(deal.title) ? `model:${extractModel(deal.title)}` : `title:${normalizeTitle(deal.title)}`
+  return createHash('sha256').update(product).digest('hex')
+}
+
+function assess(deal: RawDeal, history?: Awaited<ReturnType<typeof getKeepaHistory>>) {
+  const marketPrice = history?.avg90 ?? deal.marketPrice
+  const marketSource = history?.avg90 ? 'keepa_90d_avg' : deal.marketSource
+  const discountRaw = marketPrice && deal.price && marketPrice > deal.price ? (1 - deal.price / marketPrice) * 100 : undefined
+  const discount = discountRaw === undefined ? undefined : Math.round(discountRaw * 10) / 10
+  const reasons: string[] = []
+  if (!deal.price || deal.price <= 0) reasons.push('Current price not identified')
+  if (!marketPrice || !marketSource || !TRUSTED_MARKETS.has(marketSource)) reasons.push('No defensible market price (90-day Keepa average or MyDealz page comparator required)')
+  if (deal.isLive !== true) reasons.push('Offer not confirmed live on the source page')
+  if (deal.shipsToGermany !== 'yes') reasons.push('Germany delivery not confirmed')
+  if (!/^New/i.test(deal.condition ?? '')) reasons.push('New condition not confirmed')
+  if (discountRaw === undefined || discountRaw < SCAN_RULES.minDiscountPct) reasons.push(`Discount below ${SCAN_RULES.minDiscountPct}% or unavailable`)
+  if (deal.price !== undefined && deal.price > SCAN_RULES.maxEligiblePrice) reasons.push(`Price exceeds €${SCAN_RULES.maxEligiblePrice}`)
+  if (!deal.asin && !deal.ean && !extractModel(deal.title)) reasons.push('No stable product identifier for deduplication')
+  return { marketPrice, marketSource, discount, verified: reasons.length === 0, reasons }
+}
+
+async function ensureSchema(client: PoolClient) {
+  await client.query(`CREATE TABLE IF NOT EXISTS deals (
+    id BIGSERIAL PRIMARY KEY, source TEXT NOT NULL, source_id TEXT NOT NULL, dedupe_key TEXT NOT NULL,
+    title TEXT NOT NULL, deal_url TEXT NOT NULL, product_url TEXT, image_url TEXT, source_category TEXT,
+    matched_category TEXT, merchant TEXT, seller TEXT, price NUMERIC(12,2), market_price NUMERIC(12,2),
+    market_source TEXT, discount_pct NUMERIC(5,1), currency TEXT NOT NULL DEFAULT 'EUR', condition TEXT,
+    availability TEXT, shipping TEXT, ships_to_germany TEXT NOT NULL DEFAULT 'unknown', asin TEXT, ean TEXT,
+    model TEXT, price_history JSONB, verification_status TEXT NOT NULL DEFAULT 'unverified',
+    verification_notes TEXT, purchase_status TEXT NOT NULL DEFAULT 'disabled', qualifies BOOLEAN NOT NULL DEFAULT FALSE,
+    reject_reason TEXT, alerted_at TIMESTAMPTZ, alert_error TEXT, published_at TIMESTAMPTZ,
+    first_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), last_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE(source, source_id))`)
+  await client.query(`CREATE INDEX IF NOT EXISTS deals_dedupe_key_idx ON deals(dedupe_key)`)
+  await client.query(`CREATE TABLE IF NOT EXISTS scans (
+    id BIGSERIAL PRIMARY KEY, trigger TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'running',
+    started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), finished_at TIMESTAMPTZ, items_seen INT NOT NULL DEFAULT 0,
+    new_items INT NOT NULL DEFAULT 0, qualifying INT NOT NULL DEFAULT 0, alerts_sent INT NOT NULL DEFAULT 0,
+    errors INT NOT NULL DEFAULT 0, error TEXT)`)
+  await client.query(`CREATE TABLE IF NOT EXISTS scan_events (
+    id BIGSERIAL PRIMARY KEY, scan_id BIGINT NOT NULL REFERENCES scans(id), source TEXT NOT NULL,
+    kind TEXT NOT NULL, message TEXT, items INT, duration_ms INT, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW())`)
+}
+
+export async function runScan(trigger = 'manual') {
+  if (!process.env.DATABASE_URL) throw new Error('DATABASE_URL is not configured')
+  const client = await pool.connect()
+  const started = Date.now()
+  let scanId: number | undefined
+  try {
+    await client.query('SELECT pg_advisory_lock(847261930)')
+    await ensureSchema(client)
+    const scan = await client.query('INSERT INTO scans(trigger) VALUES($1) RETURNING id', [trigger])
+    scanId = Number(scan.rows[0].id)
+    const deadline = started + SCAN_LIMITS.timeBudgetMs
+    const errors: string[] = []
+    const events: { source: string; kind: string; message?: string; durationMs?: number }[] = []
+    const logError = (source: string, kind: string, message: string) => {
+      errors.push(`${source}: ${message}`)
+      events.push({ source, kind, message: message.slice(0, 500) })
+    }
+    const perSource = await Promise.all(sources.map(async (source) => {
+      const before = Date.now()
+      const missing = source.missingConfig?.()
+      if (missing) {
+        events.push({ source: source.id, kind: 'skipped', message: missing })
+        return [] as RawDeal[]
+      }
+      try { return await source.fetchDeals({ deadline, logError }) }
+      catch (e) { logError(source.id, 'fetch_error', e instanceof Error ? e.message : 'Feed failed'); return [] as RawDeal[] }
+      finally { events.push({ source: source.id, kind: 'fetch', durationMs: Date.now()-before }) }
+    }))
+    let raw = perSource.flat()
+    const seen = new Set<string>()
+    raw = raw.filter(d => { const key = `${d.source}:${d.sourceId}`; if (seen.has(key)) return false; seen.add(key); return true })
+    const sourceById = new Map(sources.map(s => [s.id,s]))
+    const enrichCounts = new Map<string, number>()
+    raw = await mapWithConcurrency(raw.slice(0, 100), SCAN_LIMITS.detailConcurrency, async deal => {
+      const source = sourceById.get(deal.source)
+      const count = enrichCounts.get(deal.source) ?? 0
+      if (!source?.enrich || !source.shouldEnrich?.(deal) || count >= Math.min(source.maxEnrich ?? SCAN_LIMITS.maxDetailFetchesPerSource, SCAN_LIMITS.maxDetailFetchesPerSource) || Date.now() >= deadline) return deal
+      enrichCounts.set(deal.source, count + 1)
+      try { return await source.enrich(deal, { deadline, logError }) }
+      catch { return { ...deal, notes: [...deal.notes, 'Source detail could not be checked'] } }
+    })
+    let added = 0, qualifying = 0, alerts = 0
+    let keepaChecks = 0
+    for (const deal of raw) {
+      if (Date.now() >= deadline - 9000) break
+      let history
+      if (deal.asin && keepaConfigured() && keepaChecks < SCAN_LIMITS.maxDetailFetchesPerSource) { keepaChecks++; try { history = await getKeepaHistory(deal.asin) } catch { /* Optional evidence source */ } }
+      const a = assess(deal, history)
+      const model = extractModel(deal.title)
+      const dedupeKey = identity(deal)
+      const matchedCategory = matchCategory([deal.title, ...deal.sourceCategories], Boolean(deal.isTrending))
+      const verification = a.verified ? 'verified' : 'unverified'
+      const result = await client.query(`INSERT INTO deals(source,source_id,dedupe_key,title,deal_url,product_url,image_url,source_category,matched_category,merchant,seller,price,market_price,market_source,discount_pct,condition,availability,shipping,ships_to_germany,asin,ean,model,price_history,verification_status,verification_notes,purchase_status,qualifies,reject_reason,published_at)
+        VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,'disabled',$26,$27,$28)
+        ON CONFLICT(source,source_id) DO UPDATE SET last_seen_at=NOW(), title=EXCLUDED.title, price=EXCLUDED.price,market_price=EXCLUDED.market_price,market_source=EXCLUDED.market_source,discount_pct=EXCLUDED.discount_pct,verification_status=EXCLUDED.verification_status,verification_notes=EXCLUDED.verification_notes,qualifies=EXCLUDED.qualifies,reject_reason=EXCLUDED.reject_reason,availability=EXCLUDED.availability,shipping=EXCLUDED.shipping,ships_to_germany=EXCLUDED.ships_to_germany
+      RETURNING (xmax=0) AS inserted, id, alerted_at`, [deal.source,deal.sourceId,dedupeKey,deal.title,deal.dealUrl,deal.productUrl,deal.imageUrl,deal.sourceCategories.join(', ').slice(0,500),matchedCategory,deal.merchant,deal.seller,deal.price,a.marketPrice,a.marketSource,a.discount,deal.condition,deal.availability,deal.shipping,deal.shipsToGermany,deal.asin,deal.ean,model,history ?? null,verification,a.reasons.join('; ').slice(0,1000),a.verified,a.reasons.join('; ').slice(0,1000),deal.publishedAt ?? null])
+      if (result.rows[0]?.inserted) added++
+      if (a.verified) qualifying++
+      const row = result.rows[0]
+      const alreadyAlerted = row.alerted_at && Date.now() - new Date(row.alerted_at).getTime() < SCAN_RULES.realertAfterDays * 86400_000
+      const duplicateProduct = await client.query('SELECT 1 FROM deals WHERE dedupe_key=$1 AND id<>$2 AND alerted_at IS NOT NULL LIMIT 1',[dedupeKey,row.id])
+      if (a.verified && !alreadyAlerted && !duplicateProduct.rowCount && alerts < SCAN_RULES.maxAlertsPerScan) {
+        const sent = await sendDealAlert({ title: deal.title, url: deal.dealUrl, store: deal.merchant, price: deal.price, originalPrice: a.marketPrice, currency: 'EUR', notes: `Verified ${a.discount}% below ${a.marketSource}; Germany delivery confirmed. Quantity limit: ${SCAN_RULES.maxQuantity}. Purchase/checkout is disabled.` })
+        if (sent.ok) { alerts++; await client.query('UPDATE deals SET alerted_at=NOW(),alert_error=NULL WHERE id=$1',[row.id]) }
+        else {
+          await client.query('UPDATE deals SET alert_error=$2 WHERE id=$1',[row.id,sent.reason])
+          logError('telegram', 'alert_error', `Telegram delivery failed (${sent.reason})`)
+        }
+      }
+    }
+    for (const event of events) {
+      await client.query(
+        'INSERT INTO scan_events(scan_id,source,kind,message,duration_ms) VALUES($1,$2,$3,$4,$5)',
+        [scanId,event.source,event.kind,event.message ?? null,event.durationMs ?? null],
+      )
+    }
+    await client.query("UPDATE scans SET status=$2,finished_at=NOW(),items_seen=$3,new_items=$4,qualifying=$5,alerts_sent=$6,errors=$7 WHERE id=$1",[scanId,errors.length?'partial':'complete',raw.length,added,qualifying,alerts,errors.length])
+    return { scanId, status: errors.length ? 'partial' : 'complete', itemsSeen: raw.length, newItems: added, qualifying, alertsSent: alerts, errors }
+  } catch (error) {
+    if (scanId) await client.query("UPDATE scans SET status='failed',finished_at=NOW(),error=$2 WHERE id=$1",[scanId,error instanceof Error?error.message:'Scan failed']).catch(()=>{})
+    throw error
+  } finally {
+    await client.query('SELECT pg_advisory_unlock(847261930)').catch(()=>{})
+    client.release()
+  }
+}
