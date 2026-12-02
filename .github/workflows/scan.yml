@@ -51,4 +51,6 @@ jobs:
             fi
           done
       - name: Scan feeds and send qualified Telegram alerts
+        env:
+          NODE_OPTIONS: --conditions=react-server
         run: npm run scan
