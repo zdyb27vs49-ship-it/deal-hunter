@@ -36,10 +36,18 @@ jobs:
       - name: Verify required secrets
         shell: bash
         run: |
-          for name in DATABASE_URL TELEGRAM_BOT_TOKEN TELEGRAM_CHAT_ID; do
+          for name in DATABASE_URL; do
             if [ -z "${!name}" ]; then
               echo "Missing required repository secret: ${name}" >&2
               exit 1
+            fi
+          done
+      - name: Warn when Telegram is not configured
+        shell: bash
+        run: |
+          for name in TELEGRAM_BOT_TOKEN TELEGRAM_CHAT_ID; do
+            if [ -z "${!name}" ]; then
+              echo "::warning::Missing ${name}; the scan will run, but verified Telegram alerts cannot be delivered."
             fi
           done
       - name: Scan feeds and send qualified Telegram alerts
