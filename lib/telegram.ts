@@ -46,6 +46,8 @@ export function formatDealMessage(alert: DealAlert) {
     lines.push(priceLine)
   }
 
+  if (alert.stock) lines.push(`📦 ${escapeHtml(alert.stock)}`)
+
   if (alert.notes) lines.push('', escapeHtml(alert.notes))
 
   if (alert.url) lines.push('', `<a href="${escapeHtml(alert.url)}">View deal</a>`)
@@ -59,16 +61,34 @@ export async function sendDealAlert(alert: DealAlert): Promise<SendResult> {
 
   if (!token || !chatId) return { ok: false, reason: 'not_configured' }
 
+  const text = formatDealMessage(alert)
+
+  // Photo first (caption max 1024 chars); fall back to a text message if Telegram
+  // can't load the image or the caption is too long.
+  if (alert.imageUrl && /^https?:\/\//.test(alert.imageUrl) && text.length <= 1024) {
+    const photo = await callTelegram(token, 'sendPhoto', {
+      chat_id: chatId,
+      photo: alert.imageUrl,
+      caption: text,
+      parse_mode: 'HTML',
+    })
+    if (photo.ok) return photo
+  }
+
+  return callTelegram(token, 'sendMessage', {
+    chat_id: chatId,
+    text,
+    parse_mode: 'HTML',
+    link_preview_options: { is_disabled: !alert.url },
+  })
+}
+
+async function callTelegram(token: string, method: string, body: Record<string, unknown>): Promise<SendResult> {
   try {
-    const response = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+    const response = await fetch(`https://api.telegram.org/bot${token}/${method}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        chat_id: chatId,
-        text: formatDealMessage(alert),
-        parse_mode: 'HTML',
-        link_preview_options: { is_disabled: !alert.url },
-      }),
+      body: JSON.stringify(body),
       signal: AbortSignal.timeout(TELEGRAM_TIMEOUT_MS),
       cache: 'no-store',
     })
@@ -79,7 +99,7 @@ export async function sendDealAlert(alert: DealAlert): Promise<SendResult> {
 
     if (!response.ok || !data?.ok || !data.result) {
       // Log only Telegram's description; the request URL contains the bot token.
-      console.error('[telegram] sendMessage failed:', response.status, data?.description ?? 'unknown')
+      console.error(`[telegram] ${method} failed:`, response.status, data?.description ?? 'unknown')
       return { ok: false, reason: 'telegram_error' }
     }
 
