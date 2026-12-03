@@ -11,7 +11,7 @@ const MAX_WATCH_ALERTS_PER_SCAN = 5
 
 export type WatchEntry = { keyword: string; maxPrice: number | null }
 
-async function tg(method: string, body: Record<string, unknown>) {
+export async function tg(method: string, body: Record<string, unknown>) {
   const token = process.env.TELEGRAM_BOT_TOKEN
   if (!token) return null
   try {
@@ -28,6 +28,7 @@ async function tg(method: string, body: Record<string, unknown>) {
     return null
   }
 }
+
 function reply(text: string) {
   return tg('sendMessage', { chat_id: process.env.TELEGRAM_CHAT_ID, text, parse_mode: 'HTML' })
 }
@@ -53,16 +54,9 @@ const HELP = [
 ].join('\n')
 
 /** Read new bot messages from the owner's chat and apply watchlist commands. */
-export async function processBotCommands(client: PoolClient) {
+export async function processBotCommands(client: PoolClient, updates: { message?: { chat?: { id: number }; text?: string } }[]) {
   const chatId = process.env.TELEGRAM_CHAT_ID
   if (!process.env.TELEGRAM_BOT_TOKEN || !chatId) return
-
-  const state = await client.query("SELECT value FROM bot_state WHERE key='update_offset'")
-  const offset = Number(state.rows[0]?.value ?? 0)
-  const data = await tg('getUpdates', { offset, timeout: 0, allowed_updates: ['message'] })
-  const updates = (data?.result ?? []) as { update_id: number; message?: { chat?: { id: number }; text?: string } }[]
-  if (!updates.length) return
-
   for (const u of updates) {
     const msg = u.message
     if (!msg?.text || String(msg.chat?.id) !== String(chatId)) continue
@@ -97,12 +91,6 @@ export async function processBotCommands(client: PoolClient) {
       await reply(HELP)
     }
   }
-
-  const next = updates[updates.length - 1].update_id + 1
-  await client.query(
-    "INSERT INTO bot_state(key,value) VALUES('update_offset',$1) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value",
-    [String(next)],
-  )
 }
 
 export async function loadWatchlist(client: PoolClient): Promise<WatchEntry[]> {
