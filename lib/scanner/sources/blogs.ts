@@ -120,6 +120,12 @@ export const BLOG_FEEDS: [id: string, url: string][] = [
   ['preisjaeger-preisfehler', 'https://www.preisjaeger.at/rss/gruppe/preisfehler'],
   ['mytopdeals-preisfehler', 'https://www.mytopdeals.net/tag/preisfehler/feed/'],
   ['mein-deal-preisfehler', 'https://www.mein-deal.com/category/preisfehler/feed/'],
+  // Collectibles + tech deal sites
+  ['pokezentrum', 'https://www.pokezentrum.de/feed/'],
+  ['computerbild', 'https://www.computerbild.de/rssfeed_2261.xml?node=10'],
+  ['mobilegeeks', 'https://www.mobilegeeks.de/feed/'],
+  ['apfelpage', 'https://www.apfelpage.de/feed/'],
+  ['techbook', 'https://www.techbook.de/feed'],
 ]
 
 export const blogSources: DealSource[] = BLOG_FEEDS.map(([id, url]) => makeRssSource(id, url))
