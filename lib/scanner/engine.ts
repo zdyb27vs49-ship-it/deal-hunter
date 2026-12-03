@@ -14,6 +14,7 @@ import type { DealSource, RawDeal } from './types'
 import { sendDealAlert } from '@/lib/telegram'
 import { ensureWatchSchema, loadWatchlist, matchWatch, watchAlertLimit } from './watchlist'
 import { ensureAlertSchema, recordAlert } from './alerts'
+import { extractShopPrice, getShopPage, priceTooHigh } from './shop-price'
 
 const sources: DealSource[] = [mydealzSource, dealDoktorSource, preisjaegerSource, ebaySource, ...blogSources]
 
@@ -28,7 +29,7 @@ const JUNK_RE = /leasing|leasen|jahresabo|\babo\b|e-paper|zeitschrift|magazin|go
 const GONE_RE = /abgelaufen|ausverkauft|nicht mehr (?:verf(?:ü|ue)gbar|erh(?:ä|ae)ltlich|lieferbar|bestellbar)|derzeit nicht verf(?:ü|ue)gbar|currently unavailable|deal (?:ist )?(?:vorbei|beendet)|leider vorbei|vergriffen|nicht auf lager|expired/i
 
 /** Last check right before alerting: is the offer still buyable? Unknown counts as buyable. */
-export async function stillBuyable(deal: { dealUrl: string; asin?: string }): Promise<boolean> {
+export async function stillBuyable(deal: { dealUrl: string; asin?: string; productUrl?: string; price?: number }): Promise<boolean> {
   try {
     const html = await fetchText(deal.dealUrl)
     // MyDealz/Preisjaeger deal pages carry expiry flags in their page state.
@@ -37,11 +38,18 @@ export async function stillBuyable(deal: { dealUrl: string; asin?: string }): Pr
     const article = html.match(/<article[\s\S]*?<\/article>/i)?.[0]
     if (article && GONE_RE.test(article.replace(/<[^>]+>/g, ' ').slice(0, 4000))) return false
   } catch { /* deal page unreachable: fall through */ }
-  if (deal.asin) {
-    try {
-      const page = await fetchText(`https://www.amazon.de/dp/${deal.asin}`)
-      if (/Derzeit nicht verf(?:ü|ue)gbar|Currently unavailable/i.test(page)) return false
-    } catch { /* Amazon often blocks bots: treat as unknown */ }
+  // Open the shop itself: sold out there, or the price there is far above the deal price
+  // (deal ended, e.g. 175 € on MyDealz but 1000 € on Amazon) -> not buyable.
+  const thread = deal.dealUrl.match(/^(https:\/\/www\.(?:mydealz\.de|preisjaeger\.at))\/deals\/.*-(\d+)(?:[/?#]|$)/)
+  const shopUrl = deal.asin ? `https://www.amazon.de/dp/${deal.asin}`
+    : deal.productUrl && deal.productUrl !== deal.dealUrl ? deal.productUrl
+    : thread ? `${thread[1]}/visit/threadmain/${thread[2]}` : undefined
+  if (shopUrl) {
+    const shop = await getShopPage(shopUrl)
+    if (shop) {
+      if (/amazon\./.test(shop.url) && /Derzeit nicht verf(?:ü|ue)gbar|Currently unavailable/i.test(shop.html)) return false
+      if (priceTooHigh(deal.price, extractShopPrice(shop.html, shop.url))) return false
+    }
   }
   return true
 }
