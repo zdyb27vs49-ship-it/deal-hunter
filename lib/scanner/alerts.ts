@@ -4,10 +4,11 @@ import { tg } from './watchlist'
 // Every sent alert gets a "Still available?" button. The bot process answers it within
 // seconds and keeps rechecking open alerts; when a deal is gone it posts a follow-up.
 
-export type TrackedDeal = { dealUrl: string; asin?: string; title: string }
-export type BuyableCheck = (deal: { dealUrl: string; asin?: string }) => Promise<boolean>
+export type TrackedDeal = { dealUrl: string; asin?: string; title: string; price?: number; productUrl?: string }
+export type BuyableCheck = (deal: { dealUrl: string; asin?: string; productUrl?: string; price?: number }) => Promise<boolean>
 type TgMessage = { message_id: number; text?: string; caption?: string; entities?: { type: string; url?: string }[]; caption_entities?: { type: string; url?: string }[] }
-type AlertRow = { id: string; message_id: string; title: string; deal_url: string; asin: string | null; gone_at: Date | null }
+type AlertRow = { id: string; message_id: string; title: string; deal_url: string; asin: string | null; price: string | null; shop_url: string | null; gone_at: Date | null }
+const toDeal = (r: AlertRow) => ({ dealUrl: r.deal_url, asin: r.asin ?? undefined, productUrl: r.shop_url ?? undefined, price: r.price === null ? undefined : Number(r.price) })
 
 const RECHECK_HOURS = 48
 
@@ -19,13 +20,14 @@ export async function ensureAlertSchema(client: PoolClient) {
   await client.query(`CREATE TABLE IF NOT EXISTS sent_alerts (
     id BIGSERIAL PRIMARY KEY, message_id BIGINT NOT NULL, title TEXT NOT NULL, deal_url TEXT NOT NULL, asin TEXT,
     sent_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), last_checked TIMESTAMPTZ, gone_at TIMESTAMPTZ)`)
+  await client.query('ALTER TABLE sent_alerts ADD COLUMN IF NOT EXISTS price NUMERIC(12,2), ADD COLUMN IF NOT EXISTS shop_url TEXT')
 }
 
 /** Remember a sent alert and attach the "Still available?" button to it. */
 export async function recordAlert(client: PoolClient, messageId: number, deal: TrackedDeal) {
   const res = await client.query(
-    'INSERT INTO sent_alerts(message_id,title,deal_url,asin) VALUES($1,$2,$3,$4) RETURNING id',
-    [messageId, deal.title.slice(0, 500), deal.dealUrl, deal.asin ?? null],
+    'INSERT INTO sent_alerts(message_id,title,deal_url,asin,price,shop_url) VALUES($1,$2,$3,$4,$5,$6) RETURNING id',
+    [messageId, deal.title.slice(0, 500), deal.dealUrl, deal.asin ?? null, deal.price ?? null, deal.productUrl ?? null],
   )
   await tg('editMessageReplyMarkup', {
     chat_id: process.env.TELEGRAM_CHAT_ID,
@@ -38,7 +40,7 @@ async function markGone(client: PoolClient, row: AlertRow) {
   await client.query('UPDATE sent_alerts SET gone_at=NOW() WHERE id=$1', [row.id])
   await tg('sendMessage', {
     chat_id: process.env.TELEGRAM_CHAT_ID,
-    text: `❌ <b>Not available anymore:</b> ${esc(row.title)}`,
+    text: `❌ <b>Not available anymore</b> (sold out, expired or price went up): ${esc(row.title)}`,
     parse_mode: 'HTML',
     reply_parameters: { message_id: Number(row.message_id), allow_sending_without_reply: true },
   })
@@ -61,23 +63,27 @@ export async function handleCallback(
   const msg = cb.message
   const link = [...(msg?.caption_entities ?? []), ...(msg?.entities ?? [])].find((e) => e.type === 'text_link')?.url
   if (!row && msg && link) {
-    const title = (msg.caption ?? msg.text ?? 'Deal').split('\n')[0].replace(/^🔥\s*/, '')
+    const body = msg.caption ?? msg.text ?? 'Deal'
+    const title = body.split('\n')[0].replace(/^🔥\s*/, '')
+    const price = body.match(/💰\s*€([\d,]+(?:\.\d{1,2})?)/)?.[1]?.replace(/,/g, '')
     const res = await client.query(
-      'INSERT INTO sent_alerts(message_id,title,deal_url,asin) VALUES($1,$2,$3,$4) RETURNING *',
-      [msg.message_id, title.slice(0, 500), link, link.match(/amazon\.[a-z.]+\/(?:.*\/)?dp\/([A-Z0-9]{10})/)?.[1] ?? null],
+      'INSERT INTO sent_alerts(message_id,title,deal_url,asin,price) VALUES($1,$2,$3,$4,$5) RETURNING *',
+      [msg.message_id, title.slice(0, 500), link, link.match(/amazon\.[a-z.]+\/(?:.*\/)?dp\/([A-Z0-9]{10})/)?.[1] ?? null, price ?? null],
     )
     row = res.rows[0] as AlertRow
   }
   if (!row) return tg('answerCallbackQuery', { callback_query_id: cb.id, text: 'Unknown deal' })
   if (row.gone_at) return tg('answerCallbackQuery', { callback_query_id: cb.id, text: '❌ Not available anymore', show_alert: true })
-  const ok = await check({ dealUrl: row.deal_url, asin: row.asin ?? undefined })
+  // Telegram wants an answer within seconds; the shop check can take longer, so answer first.
+  await tg('answerCallbackQuery', { callback_query_id: cb.id, text: '🔎 Checking the shop…' })
+  const ok = await check(toDeal(row))
   await client.query('UPDATE sent_alerts SET last_checked=NOW() WHERE id=$1', [row.id])
-  await tg('answerCallbackQuery', {
-    callback_query_id: cb.id,
-    text: ok ? '✅ Still available (checked just now)' : '❌ Not available anymore',
-    show_alert: true,
+  if (!ok) return markGone(client, row)
+  await tg('sendMessage', {
+    chat_id: process.env.TELEGRAM_CHAT_ID,
+    text: '✅ Still available at the deal price (checked just now)',
+    reply_parameters: { message_id: Number(row.message_id), allow_sending_without_reply: true },
   })
-  if (!ok) await markGone(client, row)
 }
 
 /** Recheck open alerts (oldest check first) and post a follow-up for any that are gone. */
@@ -88,7 +94,7 @@ export async function recheckAlerts(client: PoolClient, check: BuyableCheck, lim
     [limit],
   )
   for (const row of res.rows as AlertRow[]) {
-    const ok = await check({ dealUrl: row.deal_url, asin: row.asin ?? undefined })
+    const ok = await check(toDeal(row))
     await client.query('UPDATE sent_alerts SET last_checked=NOW() WHERE id=$1', [row.id])
     if (!ok) await markGone(client, row)
   }
