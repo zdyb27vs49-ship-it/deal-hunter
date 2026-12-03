@@ -1,6 +1,8 @@
 export const SCAN_RULES = {
   minDiscountPct: 75,
-  maxEligiblePrice: 150,
+  maxEligiblePrice: 2000,
+  /** Normal (market) price must be at least this, so cheap junk at 75% off isn't flagged. */
+  minOriginalPrice: 50,
   maxQuantity: 3,
   /** Same product (ASIN/EAN/model) is not re-alerted within this window. */
   realertAfterDays: 14,
