@@ -9,7 +9,7 @@ export const SCAN_RULES = {
 
 export const SCAN_LIMITS = {
   /** Leave time to persist results and send alerts inside Hobby's 60s function cap. */
-  timeBudgetMs: 42_000,
+  timeBudgetMs: 90_000,
   fetchTimeoutMs: 6_000,
   detailConcurrency: 2,
   maxDetailFetchesPerSource: 15,
