@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto'
 import type { PoolClient } from 'pg'
 import { pool } from '@/lib/db'
 import { SCAN_LIMITS, SCAN_RULES } from './config'
-import { extractModel, mapWithConcurrency, matchCategory, mentionsPriceError, normalizeTitle } from './parse'
+import { extractModel, fetchText, mapWithConcurrency, matchCategory, mentionsPriceError, normalizeTitle } from './parse'
 import { mydealzSource, preisjaegerSource } from './sources/pepper'
 import { dealDoktorSource } from './sources/dealdoktor'
 import { ebaySource } from './sources/ebay'
@@ -22,6 +22,27 @@ function stockText(deal: RawDeal) {
 }
 
 const JUNK_RE = /leasing|leasen|jahresabo|\babo\b|e-paper|zeitschrift|magazin|google play|app store|handyvertrag|tarif|kreuzfahrt|reise|hotel|flug|urlaub/i
+
+const GONE_RE = /abgelaufen|ausverkauft|nicht mehr (?:verf(?:ü|ue)gbar|erh(?:ä|ae)ltlich|lieferbar|bestellbar)|derzeit nicht verf(?:ü|ue)gbar|currently unavailable|deal (?:ist )?(?:vorbei|beendet)|leider vorbei|vergriffen|nicht auf lager|expired/i
+
+/** Last check right before alerting: is the offer still buyable? Unknown counts as buyable. */
+async function stillBuyable(deal: RawDeal): Promise<boolean> {
+  try {
+    const html = await fetchText(deal.dealUrl)
+    // MyDealz/Preisjaeger deal pages carry expiry flags in their page state.
+    if (/"isExpired":true|"isMaybeExpired":true/.test(html)) return false
+    // Blog posts: check only the article itself, not sidebars with other deals.
+    const article = html.match(/<article[\s\S]*?<\/article>/i)?.[0]
+    if (article && GONE_RE.test(article.replace(/<[^>]+>/g, ' ').slice(0, 4000))) return false
+  } catch { /* deal page unreachable: fall through */ }
+  if (deal.asin) {
+    try {
+      const page = await fetchText(`https://www.amazon.de/dp/${deal.asin}`)
+      if (/Derzeit nicht verf(?:ü|ue)gbar|Currently unavailable/i.test(page)) return false
+    } catch { /* Amazon often blocks bots: treat as unknown */ }
+  }
+  return true
+}
 
 const TRUSTED_MARKETS = new Set(['keepa_90d_avg', 'community_next_best_price', 'price_comparison_in_post'])
 function identity(deal: RawDeal) {
@@ -137,6 +158,10 @@ export async function runScan(trigger = 'manual') {
       const alreadyAlerted = row.alerted_at && Date.now() - new Date(row.alerted_at).getTime() < SCAN_RULES.realertAfterDays * 86400_000
       const duplicateProduct = await client.query('SELECT 1 FROM deals WHERE dedupe_key=$1 AND id<>$2 AND alerted_at IS NOT NULL LIMIT 1',[dedupeKey,row.id])
       if (a.verified && !alreadyAlerted && !duplicateProduct.rowCount && alerts < SCAN_RULES.maxAlertsPerScan) {
+        if (!(await stillBuyable(deal))) {
+          await client.query('UPDATE deals SET alert_error=$2 WHERE id=$1',[row.id,'no longer buyable'])
+          continue
+        }
         const sent = await sendDealAlert({ title: deal.title, url: deal.dealUrl, store: deal.merchant, price: deal.price, originalPrice: a.marketPrice, currency: 'EUR', imageUrl: deal.imageUrl, stock: stockText(deal), notes: `${mentionsPriceError(deal.text) ? 'PREISFEHLER! ' : ''}Verified ${a.discount}% below ${a.marketSource}; Germany delivery confirmed. Quantity limit: ${SCAN_RULES.maxQuantity}. Purchase/checkout is disabled.` })
         if (sent.ok) { alerts++; await client.query('UPDATE deals SET alerted_at=NOW(),alert_error=NULL WHERE id=$1',[row.id]) }
         else {
