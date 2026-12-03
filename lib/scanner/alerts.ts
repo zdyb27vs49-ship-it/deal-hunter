@@ -36,19 +36,28 @@ export async function recordAlert(client: PoolClient, messageId: number, deal: T
   })
 }
 
-async function markGone(client: PoolClient, row: AlertRow) {
-  await client.query('UPDATE sent_alerts SET gone_at=NOW() WHERE id=$1', [row.id])
-  await tg('sendMessage', {
-    chat_id: process.env.TELEGRAM_CHAT_ID,
-    text: `❌ <b>Not available anymore</b> (sold out, expired or price went up): ${esc(row.title)}`,
-    parse_mode: 'HTML',
-    reply_parameters: { message_id: Number(row.message_id), allow_sending_without_reply: true },
-  })
-  await tg('editMessageReplyMarkup', {
+const now = () => new Date().toLocaleTimeString('de-DE', { timeZone: 'Europe/Berlin', hour: '2-digit', minute: '2-digit' })
+
+function setButton(row: AlertRow, text: string) {
+  return tg('editMessageReplyMarkup', {
     chat_id: process.env.TELEGRAM_CHAT_ID,
     message_id: Number(row.message_id),
-    reply_markup: { inline_keyboard: [[{ text: '❌ Sold out / expired', callback_data: `chk:${row.id}` }]] },
+    reply_markup: { inline_keyboard: [[{ text, callback_data: `chk:${row.id}` }]] },
   })
+}
+
+/** notify=true (automatic recheck) posts one follow-up; a button check only updates the button. */
+async function markGone(client: PoolClient, row: AlertRow, notify = true) {
+  await client.query('UPDATE sent_alerts SET gone_at=NOW() WHERE id=$1', [row.id])
+  if (notify) {
+    await tg('sendMessage', {
+      chat_id: process.env.TELEGRAM_CHAT_ID,
+      text: `❌ <b>Not available anymore</b> (sold out, expired or price went up): ${esc(row.title)}`,
+      parse_mode: 'HTML',
+      reply_parameters: { message_id: Number(row.message_id), allow_sending_without_reply: true },
+    })
+  }
+  await setButton(row, `❌ Not available anymore · ${now()}`)
 }
 
 /** Button press: check the deal right now and answer with a popup. */
@@ -78,12 +87,9 @@ export async function handleCallback(
   await tg('answerCallbackQuery', { callback_query_id: cb.id, text: '🔎 Checking the shop…' })
   const ok = await check(toDeal(row))
   await client.query('UPDATE sent_alerts SET last_checked=NOW() WHERE id=$1', [row.id])
-  if (!ok) return markGone(client, row)
-  await tg('sendMessage', {
-    chat_id: process.env.TELEGRAM_CHAT_ID,
-    text: '✅ Still available at the deal price (checked just now)',
-    reply_parameters: { message_id: Number(row.message_id), allow_sending_without_reply: true },
-  })
+  // Result goes onto the button itself: no extra chat message.
+  if (!ok) return markGone(client, row, false)
+  await setButton(row, `✅ Still available · checked ${now()} (tap to recheck)`)
 }
 
 /** Recheck open alerts (oldest check first) and post a follow-up for any that are gone. */
