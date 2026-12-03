@@ -114,6 +114,8 @@ export async function runScan(trigger = 'manual') {
       try { return await source.enrich(deal, { deadline, logError }) }
       catch { return { ...deal, notes: [...deal.notes, 'Source detail could not be checked'] } }
     })
+    // Check qualifying deals first so alerts go out even if the time budget runs out.
+    raw.sort((x, y) => Number(assess(y).verified) - Number(assess(x).verified))
     let added = 0, qualifying = 0, alerts = 0
     let keepaChecks = 0
     for (const deal of raw) {
