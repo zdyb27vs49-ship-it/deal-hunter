@@ -75,6 +75,7 @@ function assess(deal: RawDeal, history?: Awaited<ReturnType<typeof getKeepaHisto
   if (/used|gebraucht|refurb|b-ware/i.test(deal.condition ?? '')) reasons.push('Not new (used/refurbished)')
   if (discountRaw === undefined || discountRaw < SCAN_RULES.minDiscountPct) reasons.push(`Discount below ${SCAN_RULES.minDiscountPct}% or unavailable`)
   if (deal.price !== undefined && deal.price > SCAN_RULES.maxEligiblePrice) reasons.push(`Price exceeds €${SCAN_RULES.maxEligiblePrice}`)
+  if (marketPrice !== undefined && marketPrice < SCAN_RULES.minOriginalPrice) reasons.push(`Normal price below €${SCAN_RULES.minOriginalPrice}`)
   if (JUNK_RE.test(deal.title)) reasons.push('Not a product deal (subscription, contract, travel, app)')
   return { marketPrice, marketSource, discount, verified: reasons.length === 0, reasons }
 }
