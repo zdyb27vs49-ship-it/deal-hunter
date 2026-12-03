@@ -117,7 +117,6 @@ export const BLOG_FEEDS: [id: string, url: string][] = [
   ['monsterdealz', 'https://www.monsterdealz.de/feed/'],
   ['mein-deal', 'https://www.mein-deal.com/feed/'],
   // Dedicated price-error (Preisfehler) feeds
-  ['preisjaeger-preisfehler', 'https://www.preisjaeger.at/rss/gruppe/preisfehler'],
   ['mytopdeals-preisfehler', 'https://www.mytopdeals.net/tag/preisfehler/feed/'],
   ['mein-deal-preisfehler', 'https://www.mein-deal.com/category/preisfehler/feed/'],
   // Collectibles + tech deal sites
