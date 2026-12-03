@@ -12,6 +12,8 @@ import { blogSources } from './sources/blogs'
 import { getKeepaHistory, keepaConfigured } from './keepa'
 import type { DealSource, RawDeal } from './types'
 import { sendDealAlert } from '@/lib/telegram'
+import { ensureWatchSchema, loadWatchlist, matchWatch, watchAlertLimit } from './watchlist'
+import { ensureAlertSchema, recordAlert } from './alerts'
 
 const sources: DealSource[] = [mydealzSource, dealDoktorSource, preisjaegerSource, ebaySource, ...blogSources]
 
@@ -26,7 +28,7 @@ const JUNK_RE = /leasing|leasen|jahresabo|\babo\b|e-paper|zeitschrift|magazin|go
 const GONE_RE = /abgelaufen|ausverkauft|nicht mehr (?:verf(?:ü|ue)gbar|erh(?:ä|ae)ltlich|lieferbar|bestellbar)|derzeit nicht verf(?:ü|ue)gbar|currently unavailable|deal (?:ist )?(?:vorbei|beendet)|leider vorbei|vergriffen|nicht auf lager|expired/i
 
 /** Last check right before alerting: is the offer still buyable? Unknown counts as buyable. */
-async function stillBuyable(deal: RawDeal): Promise<boolean> {
+export async function stillBuyable(deal: { dealUrl: string; asin?: string }): Promise<boolean> {
   try {
     const html = await fetchText(deal.dealUrl)
     // MyDealz/Preisjaeger deal pages carry expiry flags in their page state.
@@ -90,6 +92,8 @@ async function ensureSchema(client: PoolClient) {
   await client.query(`CREATE TABLE IF NOT EXISTS scan_events (
     id BIGSERIAL PRIMARY KEY, scan_id BIGINT NOT NULL REFERENCES scans(id), source TEXT NOT NULL,
     kind TEXT NOT NULL, message TEXT, items INT, duration_ms INT, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW())`)
+  await ensureWatchSchema(client)
+  await ensureAlertSchema(client)
 }
 
 export async function runScan(trigger = 'manual') {
@@ -135,9 +139,26 @@ export async function runScan(trigger = 'manual') {
       try { return await source.enrich(deal, { deadline, logError }) }
       catch { return { ...deal, notes: [...deal.notes, 'Source detail could not be checked'] } }
     })
+    // Watchlist: alert on any live deal matching a /watch keyword, at any discount.
+    let watchSent = 0
+    try {
+      const watch = await loadWatchlist(client)
+      for (const deal of raw) {
+        if (watchSent >= watchAlertLimit || Date.now() >= deadline - 20000) break
+        const w = matchWatch(deal, watch)
+        if (!w || assess(deal).verified) continue
+        const key = identity(deal)
+        const claim = await client.query('INSERT INTO watch_alerts(deal_key,keyword) VALUES($1,$2) ON CONFLICT DO NOTHING RETURNING 1', [key, w.keyword])
+        if (!claim.rowCount || !(await stillBuyable(deal))) continue
+        const a = assess(deal)
+        const sent = await sendDealAlert({ title: deal.title, url: deal.dealUrl, store: deal.merchant, price: deal.price, originalPrice: a.marketPrice, currency: 'EUR', imageUrl: deal.imageUrl, stock: stockText(deal), notes: `👀 Watchlist match: "${w.keyword}"${mentionsPriceError(deal.text) ? ' · PREISFEHLER!' : ''}` })
+        if (sent.ok) { watchSent++; await recordAlert(client, sent.messageId, deal) }
+        else await client.query('DELETE FROM watch_alerts WHERE deal_key=$1', [key])
+      }
+    } catch (e) { logError('watchlist', 'watch_error', e instanceof Error ? e.message : 'Watchlist failed') }
     // Check qualifying deals first so alerts go out even if the time budget runs out.
     raw.sort((x, y) => Number(assess(y).verified) - Number(assess(x).verified))
-    let added = 0, qualifying = 0, alerts = 0
+    let added = 0, qualifying = 0, alerts = watchSent
     let keepaChecks = 0
     for (const deal of raw) {
       if (Date.now() >= deadline - 9000) break
@@ -163,7 +184,7 @@ export async function runScan(trigger = 'manual') {
           continue
         }
         const sent = await sendDealAlert({ title: deal.title, url: deal.dealUrl, store: deal.merchant, price: deal.price, originalPrice: a.marketPrice, currency: 'EUR', imageUrl: deal.imageUrl, stock: stockText(deal), notes: `${mentionsPriceError(deal.text) ? 'PREISFEHLER! ' : ''}Verified ${a.discount}% below ${a.marketSource}; Germany delivery confirmed. Quantity limit: ${SCAN_RULES.maxQuantity}. Purchase/checkout is disabled.` })
-        if (sent.ok) { alerts++; await client.query('UPDATE deals SET alerted_at=NOW(),alert_error=NULL WHERE id=$1',[row.id]) }
+        if (sent.ok) { alerts++; await client.query('UPDATE deals SET alerted_at=NOW(),alert_error=NULL WHERE id=$1',[row.id]); await recordAlert(client, sent.messageId, deal) }
         else {
           await client.query('UPDATE deals SET alert_error=$2 WHERE id=$1',[row.id,sent.reason])
           logError('telegram', 'alert_error', `Telegram delivery failed (${sent.reason})`)
