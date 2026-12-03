@@ -12,7 +12,7 @@ export const SCAN_LIMITS = {
   timeBudgetMs: 42_000,
   fetchTimeoutMs: 6_000,
   detailConcurrency: 2,
-  maxDetailFetchesPerSource: 6,
+  maxDetailFetchesPerSource: 15,
   staleScanAfterMs: 10 * 60_000,
 } as const
 
